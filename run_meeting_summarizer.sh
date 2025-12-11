@@ -7,6 +7,42 @@ WHISPER_CPP_REPO="https://github.com/ggerganov/whisper.cpp.git"
 WHISPER_CPP_DIR="whisper.cpp"
 WHISPER_MODEL="small"   # Change to "base", "medium", "large", etc. as needed
 PYTHON_SCRIPT="main.py" # Change this to the name of your Python script
+DOCKER_IMAGE_NAME="meeting-summarizer"
+DOCKER_PORT=7860
+HOST_OLLAMA_URL_DEFAULT="http://host.docker.internal:11434"
+
+MODE=${1:-native}
+
+usage() {
+    echo "Usage: $0 [native|docker]"
+    echo "  native (default) : setup dependencies on the host and run main.py"
+    echo "  docker           : build/run the Dockerized version"
+}
+
+if [[ "$MODE" == "--help" || "$MODE" == "-h" ]]; then
+    usage
+    exit 0
+fi
+
+if [[ "$MODE" == "docker" || "$MODE" == "--docker" ]]; then
+    if ! command -v docker &>/dev/null; then
+        echo "Docker is not installed. Please install Docker Desktop and retry."
+        exit 1
+    fi
+
+    echo "Building Docker image '$DOCKER_IMAGE_NAME' (Whisper model: $WHISPER_MODEL)..."
+    docker build --build-arg WHISPER_MODEL="$WHISPER_MODEL" -t "$DOCKER_IMAGE_NAME" .
+    if [ $? -ne 0 ]; then
+        echo "Docker build failed."
+        exit 1
+    fi
+
+    echo "Starting container from '$DOCKER_IMAGE_NAME'..."
+    docker run --rm -p ${DOCKER_PORT}:7860 \
+        -e OLLAMA_SERVER_URL="${OLLAMA_SERVER_URL:-$HOST_OLLAMA_URL_DEFAULT}" \
+        "$DOCKER_IMAGE_NAME"
+    exit $?
+fi
 
 # Step 1: Check if Python is installed
 if ! command -v $PYTHON_VERSION &>/dev/null; then

@@ -1,11 +1,23 @@
 import subprocess
 import os
+from pathlib import Path
 import gradio as gr
 import requests
 import json
 
-OLLAMA_SERVER_URL = "http://localhost:11434"  # Replace this with your actual Ollama server URL if different
-WHISPER_MODEL_DIR = "./whisper.cpp/models"  # Directory where whisper models are stored
+BASE_DIR = Path(__file__).resolve().parent
+OLLAMA_SERVER_URL = os.environ.get(
+    "OLLAMA_SERVER_URL", "http://localhost:11434"
+)  # Allow overriding via environment variable
+WHISPER_CPP_DIR = BASE_DIR / "whisper.cpp"
+WHISPER_MODEL_DIR = WHISPER_CPP_DIR / "models"  # Directory where whisper models are stored
+WHISPER_BINARY_CANDIDATES = [
+    WHISPER_CPP_DIR / "build/bin/whisper-cli",
+    WHISPER_CPP_DIR / "build/bin/main",
+    WHISPER_CPP_DIR / "whisper-cli",
+    WHISPER_CPP_DIR / "main",
+]
+WHISPER_MODEL_TEMPLATE = "ggml-{name}.bin"
 
 
 def get_available_models() -> list[str]:
@@ -38,6 +50,11 @@ def get_available_whisper_models() -> list[str]:
     valid_models = ["base", "small", "medium", "large", "large-V3"]
 
     # Get the list of model files in the models directory
+    if not WHISPER_MODEL_DIR.exists():
+        raise FileNotFoundError(
+            f"Whisper models directory not found at {WHISPER_MODEL_DIR}. Ensure whisper.cpp is built."
+        )
+
     model_files = [f for f in os.listdir(WHISPER_MODEL_DIR) if f.endswith(".bin")]
 
     # Filter out test models and models that aren't in the valid list
@@ -51,6 +68,61 @@ def get_available_whisper_models() -> list[str]:
     whisper_models = list(set(whisper_models))
 
     return whisper_models
+
+
+def ensure_whisper_binary_and_model(whisper_model_name: str) -> tuple[Path, Path]:
+    """
+    Ensures the whisper.cpp binary and the requested model file exist.
+
+    Args:
+        whisper_model_name (str): Whisper model to verify.
+
+    Returns:
+        tuple[Path, Path]: Paths to the whisper binary and model file.
+    """
+
+    if not WHISPER_CPP_DIR.exists():
+        raise FileNotFoundError(
+            f"whisper.cpp directory not found at {WHISPER_CPP_DIR}. Rebuild the Docker image."
+        )
+
+    whisper_binary = _ensure_whisper_binary()
+
+    model_path = WHISPER_MODEL_DIR / WHISPER_MODEL_TEMPLATE.format(name=whisper_model_name)
+    if not model_path.exists():
+        subprocess.run(
+            ["./models/download-ggml-model.sh", whisper_model_name],
+            cwd=WHISPER_CPP_DIR,
+            check=True,
+        )
+
+    return whisper_binary, model_path
+
+
+def _ensure_whisper_binary() -> Path:
+    """
+    Ensures the whisper.cpp binary exists, building it if necessary.
+    """
+
+    for candidate in WHISPER_BINARY_CANDIDATES:
+        if candidate.exists():
+            return candidate
+
+    # Attempt to rebuild
+    build_commands = [
+        ["cmake", "-B", "build"],
+        ["cmake", "--build", "build", "--config", "Release"],
+    ]
+    for cmd in build_commands:
+        subprocess.run(cmd, cwd=WHISPER_CPP_DIR, check=True)
+
+    for candidate in WHISPER_BINARY_CANDIDATES:
+        if candidate.exists():
+            return candidate
+
+    raise FileNotFoundError(
+        f"whisper.cpp binary not found in any expected location: {WHISPER_BINARY_CANDIDATES}"
+    )
 
 
 def summarize_with_model(llm_model_name: str, context: str, text: str) -> str:
@@ -142,8 +214,6 @@ def translate_and_summarize(
     Returns:
         tuple[str, str]: A tuple containing the summary and the path to the transcript file for download.
     """
-    output_file = "output.txt"
-
     print("Processing audio file:", audio_file_path)
 
     # Convert the input file to WAV format if necessary
@@ -152,14 +222,33 @@ def translate_and_summarize(
     print("Audio preprocessed:", audio_file_wav)
 
     # Call the whisper.cpp binary
-    whisper_command = f'./whisper.cpp/main -m ./whisper.cpp/models/ggml-{whisper_model_name}.bin -f "{audio_file_wav}" > {output_file}'
-    subprocess.run(whisper_command, shell=True, check=True)
+    whisper_binary, model_path = ensure_whisper_binary_and_model(
+        whisper_model_name
+    )
+
+    whisper_command = [
+        str(whisper_binary),
+        "-m",
+        str(model_path),
+        "-f",
+        audio_file_wav,
+    ]
+    try:
+        whisper_result = subprocess.run(
+            whisper_command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        error_output = exc.stdout or exc.stderr
+        raise RuntimeError(
+            f"Whisper.cpp failed with exit code {exc.returncode}.\nOutput:\n{error_output}"
+        ) from exc
 
     print("Whisper.cpp executed successfully")
 
-    # Read the output from the transcript
-    with open(output_file, "r") as f:
-        transcript = f.read()
+    transcript = whisper_result.stdout
 
     # Save the transcript to a downloadable file
     transcript_file = "transcript.txt"
@@ -171,7 +260,6 @@ def translate_and_summarize(
 
     # Clean up temporary files
     os.remove(audio_file_wav)
-    os.remove(output_file)
 
     # Return the downloadable link for the transcript and the summary text
     return summary, transcript_file
@@ -238,4 +326,4 @@ if __name__ == "__main__":
         description="Upload an audio file of a meeting and get a summary of the key concepts discussed.",
     )
 
-    iface.launch(debug=True)
+    iface.launch(server_name="0.0.0.0", server_port=7860, debug=True)
